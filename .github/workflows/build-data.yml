@@ -42,6 +42,7 @@ jobs:
           }
           fetch ol_dump_authors_latest.txt.gz authors.gz
           fetch ol_dump_editions_latest.txt.gz editions.gz
+          fetch ol_dump_works_latest.txt.gz works.gz
 
       - name: Author names
         run: pigz -dc authors.gz | python3 scripts/build_index.py authors authors.tsv && rm authors.gz
@@ -49,10 +50,15 @@ jobs:
       - name: Editions → ISBN lookup file
         run: |
           pigz -dc editions.gz | python3 scripts/build_index.py editions authors.tsv books.db stats.json
-          rm -f authors.tsv editions.gz
+          rm -f editions.gz
           rows=$(python3 -c "import json;print(json.load(open('stats.json'))['rows'])")
           echo "ISBN rows: $rows"
           if [ "$rows" -lt 5000000 ]; then echo "::error::Only $rows ISBNs — the dump looks incomplete; nothing published"; exit 1; fi
+
+      - name: Fill missing authors and subjects from the works
+        run: |
+          pigz -dc works.gz | python3 scripts/build_index.py works authors.tsv books.db stats.json
+          rm -f works.gz authors.tsv
 
       - name: Compact, make an English-language edition, compress, measure
         run: |
