@@ -10,6 +10,10 @@ on:
 permissions:
   contents: write   # to publish the release
 
+defaults:
+  run:
+    shell: bash   # bash with "pipefail": a failed download anywhere in a pipeline fails the step
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -23,16 +27,32 @@ jobs:
           sudo apt-get install -y pigz zstd >/dev/null
           df -h /
 
-      - name: Author names (streamed from Open Library)
+      - name: Download the Open Library dumps (resumes if the connection drops)
         run: |
-          curl -fsSL --retry 5 --retry-delay 30 https://openlibrary.org/data/ol_dump_authors_latest.txt.gz \
-            | pigz -dc | python3 scripts/build_index.py authors authors.tsv
+          fetch() {   # $1 = dump name, $2 = local file
+            for attempt in $(seq 1 15); do
+              if curl -fL --retry 5 --retry-all-errors --retry-delay 20 -C - -o "$2" \
+                   "https://openlibrary.org/data/$1"; then
+                if pigz -t "$2"; then ls -lh "$2"; return 0; fi
+                echo "Download of $1 is damaged; starting it again"; rm -f "$2"
+              fi
+              echo "Attempt $attempt for $1 stopped; resuming in 60 s"; sleep 60
+            done
+            echo "::error::Could not download $1 from Open Library"; return 1
+          }
+          fetch ol_dump_authors_latest.txt.gz authors.gz
+          fetch ol_dump_editions_latest.txt.gz editions.gz
 
-      - name: Editions → ISBN lookup file (streamed from Open Library)
+      - name: Author names
+        run: pigz -dc authors.gz | python3 scripts/build_index.py authors authors.tsv && rm authors.gz
+
+      - name: Editions → ISBN lookup file
         run: |
-          curl -fsSL --retry 5 --retry-delay 30 https://openlibrary.org/data/ol_dump_editions_latest.txt.gz \
-            | pigz -dc | python3 scripts/build_index.py editions authors.tsv books.db stats.json
-          rm -f authors.tsv
+          pigz -dc editions.gz | python3 scripts/build_index.py editions authors.tsv books.db stats.json
+          rm -f authors.tsv editions.gz
+          rows=$(python3 -c "import json;print(json.load(open('stats.json'))['rows'])")
+          echo "ISBN rows: $rows"
+          if [ "$rows" -lt 5000000 ]; then echo "::error::Only $rows ISBNs — the dump looks incomplete; nothing published"; exit 1; fi
 
       - name: Compact, make an English-language edition, compress, measure
         run: |
