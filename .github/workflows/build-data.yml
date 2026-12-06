@@ -1,0 +1,78 @@
+# Builds the offline ISBN lookup file from the latest Open Library data dumps and
+# publishes it on this repository's Releases page. Runs monthly, or on demand.
+name: Build book data
+
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: "0 7 8 * *"   # 8th of each month (Open Library publishes new dumps early in the month)
+
+permissions:
+  contents: write   # to publish the release
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make room on the build machine
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get install -y pigz zstd >/dev/null
+          df -h /
+
+      - name: Author names (streamed from Open Library)
+        run: |
+          curl -fsSL --retry 5 --retry-delay 30 https://openlibrary.org/data/ol_dump_authors_latest.txt.gz \
+            | pigz -dc | python3 scripts/build_index.py authors authors.tsv
+
+      - name: Editions → ISBN lookup file (streamed from Open Library)
+        run: |
+          curl -fsSL --retry 5 --retry-delay 30 https://openlibrary.org/data/ol_dump_editions_latest.txt.gz \
+            | pigz -dc | python3 scripts/build_index.py editions authors.tsv books.db stats.json
+          rm -f authors.tsv
+
+      - name: Compact, make an English-language edition, compress, measure
+        run: |
+          python3 - <<'EOF'
+          import json, os, sqlite3
+          db = sqlite3.connect("books.db"); db.execute("VACUUM"); db.close()
+          en = sqlite3.connect("books-en.db")
+          en.executescript("""
+            PRAGMA journal_mode=OFF;
+            ATTACH 'books.db' AS full;
+            CREATE TABLE books(isbn INTEGER PRIMARY KEY, title TEXT, authors TEXT, publisher TEXT, year INTEGER,
+                               pages INTEGER, subjects TEXT, lang TEXT, cover INTEGER) WITHOUT ROWID;
+            INSERT INTO books SELECT * FROM full.books WHERE isbn BETWEEN 9780000000000 AND 9781999999999;
+          """)
+          en.commit(); en.close()
+          EOF
+          zstd -q -19 -T0 --long=27 books.db -o books.db.zst
+          zstd -q -19 -T0 --long=27 books-en.db -o books-en.db.zst
+          python3 - <<'EOF'
+          import json, os
+          s = json.load(open("stats.json"))
+          mb = lambda p: round(os.path.getsize(p) / 1048576, 1)
+          s["size_mb"] = {f: mb(f) for f in ["books.db", "books.db.zst", "books-en.db", "books-en.db.zst"]}
+          json.dump(s, open("stats.json", "w"), indent=2)
+          print(json.dumps(s, indent=2))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## Book data build\n\n```json\n" + json.dumps(s, indent=2) + "\n```\n")
+          EOF
+
+      - name: Publish on the Releases page
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="data-$(date +%Y-%m)-run${{ github.run_number }}"
+          files="stats.json"
+          for f in books.db.zst books-en.db.zst; do
+            size=$(stat -c %s "$f")
+            if [ "$size" -lt 2000000000 ]; then files="$files $f"
+            else split -b 1900M -d "$f" "$f.part"; files="$files $(ls $f.part*)"; fi
+          done
+          gh release create "$tag" $files --prerelease \
+            --title "Book data $(date +%B\ %Y) (build ${{ github.run_number }})" \
+            --notes "ISBN lookup data built from the Open Library data dumps. books.db.zst = all ISBNs; books-en.db.zst = ISBNs starting 978-0/978-1 (English-language publishers). Sizes and counts in stats.json."
